@@ -5,7 +5,7 @@ let pg=null;
 if(process.env.DATABASE_URL){
   try{const {Pool}=require('pg');
     pg=new Pool({connectionString:process.env.DATABASE_URL,ssl:{rejectUnauthorized:false}});
-    pg.query("CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,name TEXT,phone TEXT UNIQUE,pass TEXT,exam TEXT,plan TEXT,at BIGINT);CREATE TABLE IF NOT EXISTS posts(id TEXT PRIMARY KEY,user_id TEXT,name TEXT,text TEXT,likes INT DEFAULT 0,at BIGINT);CREATE TABLE IF NOT EXISTS stories(id TEXT PRIMARY KEY,name TEXT,text TEXT,at BIGINT);CREATE TABLE IF NOT EXISTS friends(a TEXT,b TEXT,status TEXT,PRIMARY KEY(a,b));CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,from_id TEXT,to_id TEXT,text TEXT,at BIGINT);")
+    pg.query("CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,name TEXT,phone TEXT UNIQUE,pass TEXT,exam TEXT,plan TEXT,at BIGINT);CREATE TABLE IF NOT EXISTS posts(id TEXT PRIMARY KEY,user_id TEXT,name TEXT,text TEXT,likes INT DEFAULT 0,at BIGINT);CREATE TABLE IF NOT EXISTS stories(id TEXT PRIMARY KEY,name TEXT,text TEXT,at BIGINT);CREATE TABLE IF NOT EXISTS friends(a TEXT,b TEXT,status TEXT,PRIMARY KEY(a,b));CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,from_id TEXT,to_id TEXT,text TEXT,at BIGINT);ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_code TEXT;ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_exp BIGINT;")
       .then(()=>console.log('PostgreSQL ready')).catch(e=>console.log('PG error',e.message));
   }catch(e){console.log('pg missing',e.message);pg=null}
 }
@@ -31,17 +31,45 @@ const server=http.createServer((req,res)=>{
   if(url==='/health')return send(res,200,{ok:true,app:'Aspirants Connect',db:pg?'postgresql':'json',users:pg?Number((await q('SELECT COUNT(*) c FROM users'))[0].c):db.users.length});
   if(url==='/track'){db.stats[d.type==='install'?'installs':'opens']++;save();return send(res,200,{ok:true})}
   if(url==='/register'){
-    const u={id:Date.now()+'',name:d.name,phone:d.phone,pass:hash(d.password||''),exam:d.exam||'UPSC CSE',plan:'free',at:Date.now()};
+    const u={id:Date.now()+'',name:d.name,phone:d.phone,email:(d.email||'').toLowerCase(),pass:hash(d.password||''),exam:d.exam||'UPSC CSE',plan:'free',at:Date.now()};
     if(pg){if((await q('SELECT id FROM users WHERE phone=$1',[d.phone])).length)return send(res,400,{error:'Already registered. Login pannunga.'});
-      await q('INSERT INTO users VALUES($1,$2,$3,$4,$5,$6,$7)',[u.id,u.name,u.phone,u.pass,u.exam,u.plan,u.at]);
+      await q('INSERT INTO users(id,name,phone,pass,exam,plan,at,email) VALUES($1,$2,$3,$4,$5,$6,$7,$8)',[u.id,u.name,u.phone,u.pass,u.exam,u.plan,u.at,u.email]);
     }else{if(db.users.find(x=>x.phone===d.phone))return send(res,400,{error:'Already registered. Login pannunga.'});
       db.users.push(u);db.stats.signups++;save()}
     return send(res,200,{token:token(u),user:pub(u)})}
   if(url==='/login'){
-    let u=pg?(await q('SELECT * FROM users WHERE phone=$1 AND pass=$2',[d.phone,hash(d.password||'')]))[0]
-           :db.users.find(x=>x.phone===d.phone&&x.pass===hash(d.password||''));
+    const loginId=(d.phone||d.email||'').toLowerCase();
+    let u=pg?(await q('SELECT * FROM users WHERE (phone=$1 OR lower(email)=$1) AND pass=$2',[loginId,hash(d.password||'')]))[0]
+           :db.users.find(x=>(x.phone===loginId||(x.email||'').toLowerCase()===loginId)&&x.pass===hash(d.password||''));
     if(!u)return send(res,401,{error:'Wrong mobile or password'});
     return send(res,200,{token:token(u),user:pub(u)})}
+
+  if(url==='/forgot'){
+    const email=(d.email||'').toLowerCase();
+    let u=pg?(await q('SELECT * FROM users WHERE lower(email)=$1',[email]))[0]:db.users.find(x=>(x.email||'').toLowerCase()===email);
+    if(!u)return send(res,404,{error:'Email not registered'});
+    const code=String(Math.floor(100000+Math.random()*900000)),exp=Date.now()+15*60000;
+    if(pg)await q('UPDATE users SET reset_code=$1,reset_exp=$2 WHERE id=$3',[code,exp,u.id]);
+    else{u.reset_code=code;u.reset_exp=exp;save()}
+    let emailed=false;
+    if(process.env.RESEND_API_KEY){
+      try{const r=await fetch('https://api.resend.com/emails',{method:'POST',
+        headers:{'Authorization':'Bearer '+process.env.RESEND_API_KEY,'Content-Type':'application/json'},
+        body:JSON.stringify({from:process.env.MAIL_FROM||'Aspirants Connect <onboarding@resend.dev>',to:[email],
+          subject:'Aspirants Connect password reset code',
+          text:'Your password reset code is '+code+'. Valid for 15 minutes.'})});
+        emailed=r.ok}catch(e){}
+    }
+    console.log('Reset code for',email,emailed?'emailed':'NOT emailed (no RESEND_API_KEY)');
+    return send(res,200,{ok:true,emailed})}
+  if(url==='/reset'){
+    const email=(d.email||'').toLowerCase();
+    let u=pg?(await q('SELECT * FROM users WHERE lower(email)=$1',[email]))[0]:db.users.find(x=>(x.email||'').toLowerCase()===email);
+    if(!u||String(u.reset_code)!==String(d.code)||Number(u.reset_exp)<Date.now())
+      return send(res,400,{error:'Wrong or expired code'});
+    if(pg)await q('UPDATE users SET pass=$1,reset_code=NULL WHERE id=$2',[hash(d.password||''),u.id]);
+    else{u.pass=hash(d.password||'');u.reset_code=null;save()}
+    return send(res,200,{ok:true})}
   if(url==='/users'){
     let list=pg?await q('SELECT id,name,exam,plan FROM users ORDER BY at DESC LIMIT 50'):db.users.map(pub);
     return send(res,200,{users:list.filter(u=>String(u.id)!==String(me))})}
