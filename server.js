@@ -1,31 +1,107 @@
-// Aspirants Connect backend - ready to deploy when GitHub/hosting is given
+// Aspirants Connect backend v2 - PostgreSQL if DATABASE_URL, else JSON. Real-time via WebSocket.
 const http=require('http'),fs=require('fs'),crypto=require('crypto');
 const PORT=process.env.PORT||3000, ADMIN_KEY=process.env.ADMIN_KEY||'Aspirants@2026';
-let db={users:[],stories:[],todos:{},stats:{installs:0,opens:0,signups:0}};
-try{db=JSON.parse(fs.readFileSync('data.json'))}catch(e){}
-const save=()=>fs.writeFileSync('data.json',JSON.stringify(db));
+let pg=null;
+if(process.env.DATABASE_URL){
+  try{const {Pool}=require('pg');
+    pg=new Pool({connectionString:process.env.DATABASE_URL,ssl:{rejectUnauthorized:false}});
+    pg.query("CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,name TEXT,phone TEXT UNIQUE,pass TEXT,exam TEXT,plan TEXT,at BIGINT);CREATE TABLE IF NOT EXISTS posts(id TEXT PRIMARY KEY,user_id TEXT,name TEXT,text TEXT,likes INT DEFAULT 0,at BIGINT);CREATE TABLE IF NOT EXISTS stories(id TEXT PRIMARY KEY,name TEXT,text TEXT,at BIGINT);CREATE TABLE IF NOT EXISTS friends(a TEXT,b TEXT,status TEXT,PRIMARY KEY(a,b));CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,from_id TEXT,to_id TEXT,text TEXT,at BIGINT);")
+      .then(()=>console.log('PostgreSQL ready')).catch(e=>console.log('PG error',e.message));
+  }catch(e){console.log('pg missing',e.message);pg=null}
+}
+let db={users:[],posts:[],stories:[],friends:[],messages:[],stats:{installs:0,opens:0,signups:0}};
+try{db=Object.assign(db,JSON.parse(fs.readFileSync('data.json')))}catch(e){}
+const save=()=>{if(!pg)try{fs.writeFileSync('data.json',JSON.stringify(db))}catch(e){}};
 const hash=p=>crypto.scryptSync(p,'ac-salt',32).toString('hex');
 const token=u=>Buffer.from(JSON.stringify({id:u.id,exp:Date.now()+30*864e5})).toString('base64');
+function auth(req){try{const t=(req.headers.authorization||'').replace('Bearer ','');
+  const d=JSON.parse(Buffer.from(t,'base64').toString());return d.exp<Date.now()?null:d.id}catch(e){return null}}
 function send(res,code,obj){res.writeHead(code,{'Content-Type':'application/json','Access-Control-Allow-Origin':'*','Access-Control-Allow-Headers':'Content-Type,Authorization','Access-Control-Allow-Methods':'GET,POST,DELETE,OPTIONS'});res.end(JSON.stringify(obj))}
-http.createServer((req,res)=>{
+const pub=u=>({id:u.id,name:u.name,exam:u.exam,plan:u.plan});
+async function q(sql,params){const r=await pg.query(sql,params);return r.rows}
+let clients={};
+function push(uid,obj){const c=clients[uid];if(c&&c.readyState===1)c.send(JSON.stringify(obj))}
+function broadcast(obj){Object.values(clients).forEach(c=>{if(c.readyState===1)c.send(JSON.stringify(obj))})}
+const server=http.createServer((req,res)=>{
  if(req.method==='OPTIONS'){send(res,200,{});return}
- let body='';req.on('data',c=>body+=c);req.on('end',()=>{
+ let body='';req.on('data',c=>body+=c);req.on('end',async()=>{
   let d={};try{d=JSON.parse(body||'{}')}catch(e){}
-  const url=req.url.split('?')[0];
-  if(url==='/health')return send(res,200,{ok:true,app:'Aspirants Connect',users:db.users.length});
+  const url=req.url.split('?')[0],me=auth(req);
+  try{
+  if(url==='/health')return send(res,200,{ok:true,app:'Aspirants Connect',db:pg?'postgresql':'json',users:pg?Number((await q('SELECT COUNT(*) c FROM users'))[0].c):db.users.length});
   if(url==='/track'){db.stats[d.type==='install'?'installs':'opens']++;save();return send(res,200,{ok:true})}
-  if(url==='/register'){if(db.users.find(u=>u.phone===d.phone))return send(res,400,{error:'Already registered'});
-   const u={id:Date.now()+'',name:d.name,phone:d.phone,pass:hash(d.password||''),exam:d.exam||'',plan:'free',at:Date.now()};
-   db.users.push(u);db.stats.signups++;save();return send(res,200,{token:token(u),user:{name:u.name,exam:u.exam,plan:u.plan}})}
-  if(url==='/login'){const u=db.users.find(x=>x.phone===d.phone&&x.pass===hash(d.password||''));
-   if(!u)return send(res,401,{error:'Wrong mobile or password'});
-   return send(res,200,{token:token(u),user:{name:u.name,exam:u.exam,plan:u.plan}})}
-  if(url==='/stories'&&req.method==='GET')return send(res,200,{stories:db.stories.slice(-50)});
-  if(url==='/stories'){db.stories.push({name:d.name,text:d.text,at:Date.now()});save();return send(res,200,{ok:true})}
-  if(url==='/admin/stats'){if(req.headers['x-admin-key']!==ADMIN_KEY)return send(res,401,{error:'bad key'});
-   return send(res,200,{users:db.users.length,premium:db.users.filter(u=>u.plan!=='free').length,stats:db.stats})}
+  if(url==='/register'){
+    const u={id:Date.now()+'',name:d.name,phone:d.phone,pass:hash(d.password||''),exam:d.exam||'UPSC CSE',plan:'free',at:Date.now()};
+    if(pg){if((await q('SELECT id FROM users WHERE phone=$1',[d.phone])).length)return send(res,400,{error:'Already registered. Login pannunga.'});
+      await q('INSERT INTO users VALUES($1,$2,$3,$4,$5,$6,$7)',[u.id,u.name,u.phone,u.pass,u.exam,u.plan,u.at]);
+    }else{if(db.users.find(x=>x.phone===d.phone))return send(res,400,{error:'Already registered. Login pannunga.'});
+      db.users.push(u);db.stats.signups++;save()}
+    return send(res,200,{token:token(u),user:pub(u)})}
+  if(url==='/login'){
+    let u=pg?(await q('SELECT * FROM users WHERE phone=$1 AND pass=$2',[d.phone,hash(d.password||'')]))[0]
+           :db.users.find(x=>x.phone===d.phone&&x.pass===hash(d.password||''));
+    if(!u)return send(res,401,{error:'Wrong mobile or password'});
+    return send(res,200,{token:token(u),user:pub(u)})}
+  if(url==='/users'){
+    let list=pg?await q('SELECT id,name,exam,plan FROM users ORDER BY at DESC LIMIT 50'):db.users.map(pub);
+    return send(res,200,{users:list.filter(u=>String(u.id)!==String(me))})}
+  if(url==='/friends/request'&&me){
+    if(pg)await q("INSERT INTO friends VALUES($1,$2,'pending') ON CONFLICT DO NOTHING",[me,d.to]);
+    else if(!db.friends.find(f=>f.a===me&&f.b===d.to)){db.friends.push({a:me,b:d.to,status:'pending'});save()}
+    push(d.to,{type:'friend_request',from:me});return send(res,200,{ok:true})}
+  if(url==='/friends/accept'&&me){
+    if(pg){await q("UPDATE friends SET status='friends' WHERE a=$1 AND b=$2",[d.from,me]);
+      await q("INSERT INTO friends VALUES($1,$2,'friends') ON CONFLICT(a,b) DO UPDATE SET status='friends'",[me,d.from])}
+    else{db.friends.forEach(f=>{if(f.a===d.from&&f.b===me)f.status='friends'});
+      if(!db.friends.find(f=>f.a===me&&f.b===d.from))db.friends.push({a:me,b:d.from,status:'friends'});save()}
+    push(d.from,{type:'friend_accepted',from:me});return send(res,200,{ok:true})}
+  if(url==='/friends'&&me){
+    let fr,reqs;
+    if(pg){fr=await q("SELECT u.id,u.name,u.exam FROM friends f JOIN users u ON u.id=f.b WHERE f.a=$1 AND f.status='friends'",[me]);
+      reqs=await q("SELECT u.id,u.name,u.exam FROM friends f JOIN users u ON u.id=f.a WHERE f.b=$1 AND f.status='pending'",[me])}
+    else{const byId=id=>pub(db.users.find(u=>u.id===id)||{});
+      fr=db.friends.filter(f=>f.a===me&&f.status==='friends').map(f=>byId(f.b));
+      reqs=db.friends.filter(f=>f.b===me&&f.status==='pending').map(f=>byId(f.a))}
+    return send(res,200,{friends:fr,requests:reqs})}
+  if(url==='/posts'&&req.method==='GET'){
+    return send(res,200,{posts:pg?await q('SELECT * FROM posts ORDER BY at DESC LIMIT 50'):db.posts.slice(-50).reverse()})}
+  if(url==='/posts'&&me){
+    let u=pg?(await q('SELECT name FROM users WHERE id=$1',[me]))[0]:db.users.find(x=>x.id===me);
+    const p={id:Date.now()+'',user_id:me,name:u?u.name:'Aspirant',text:d.text,likes:0,at:Date.now()};
+    if(pg)await q('INSERT INTO posts VALUES($1,$2,$3,$4,$5,$6)',[p.id,p.user_id,p.name,p.text,0,p.at]);
+    else{db.posts.push(p);save()}
+    broadcast({type:'post',post:p});return send(res,200,{post:p})}
+  if(url==='/stories'&&req.method==='GET'){
+    return send(res,200,{stories:pg?await q('SELECT * FROM stories ORDER BY at DESC LIMIT 50'):db.stories.slice(-50).reverse()})}
+  if(url==='/stories'&&me){
+    const s={id:Date.now()+'',name:d.name,text:d.text,at:Date.now()};
+    if(pg)await q('INSERT INTO stories VALUES($1,$2,$3,$4)',[s.id,s.name,s.text,s.at]);
+    else{db.stories.push(s);save()}
+    broadcast({type:'story',story:s});return send(res,200,{ok:true})}
+  if(url==='/messages'&&me&&req.method==='GET'){
+    const w=req.url.split('with=')[1];
+    let list=pg?await q('SELECT * FROM messages WHERE (from_id=$1 AND to_id=$2) OR (from_id=$2 AND to_id=$1) ORDER BY at',[me,w])
+      :db.messages.filter(m=>(m.from_id===me&&m.to_id===w)||(m.from_id===w&&m.to_id===me));
+    return send(res,200,{messages:list})}
+  if(url==='/messages'&&me){
+    const m={id:Date.now()+'',from_id:me,to_id:d.to,text:d.text,at:Date.now()};
+    if(pg)await q('INSERT INTO messages VALUES($1,$2,$3,$4,$5)',[m.id,m.from_id,m.to_id,m.text,m.at]);
+    else{db.messages.push(m);save()}
+    push(d.to,{type:'message',message:m});return send(res,200,{message:m})}
   if(url==='/admin'){res.writeHead(200,{'Content-Type':'text/html'});
-   return res.end('<h1>Aspirants Connect Admin</h1><p>Users: '+db.users.length+'</p><p>Premium: '+db.users.filter(u=>u.plan!=="free").length+'</p>')}
+    return res.end('<h1>Aspirants Connect Admin</h1><p>Database: '+(pg?'PostgreSQL':'JSON')+'</p>')}
   send(res,404,{error:'not found'});
+  }catch(e){send(res,500,{error:e.message})}
  });
-}).listen(PORT,()=>console.log('Aspirants Connect backend on',PORT));
+});
+try{
+  const {WebSocketServer}=require('ws');
+  const wss=new WebSocketServer({server});
+  wss.on('connection',(ws,req)=>{
+    try{const d=JSON.parse(Buffer.from((req.url.split('token=')[1]||''),'base64').toString());
+      clients[d.id]=ws;ws._uid=d.id}catch(e){}
+    ws.on('close',()=>{if(ws._uid)delete clients[ws._uid]});
+  });
+  console.log('WebSocket real-time ready');
+}catch(e){console.log('ws missing')}
+server.listen(PORT,()=>console.log('Aspirants Connect backend v2 on',PORT,pg?'PostgreSQL':'JSON'));
