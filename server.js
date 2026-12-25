@@ -5,7 +5,7 @@ let pg=null;
 if(process.env.DATABASE_URL){
   try{const {Pool}=require('pg');
     pg=new Pool({connectionString:process.env.DATABASE_URL,ssl:{rejectUnauthorized:false}});
-    pg.query("CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,name TEXT,phone TEXT UNIQUE,pass TEXT,exam TEXT,plan TEXT,at BIGINT);CREATE TABLE IF NOT EXISTS posts(id TEXT PRIMARY KEY,user_id TEXT,name TEXT,text TEXT,likes INT DEFAULT 0,at BIGINT);CREATE TABLE IF NOT EXISTS stories(id TEXT PRIMARY KEY,name TEXT,text TEXT,at BIGINT);CREATE TABLE IF NOT EXISTS friends(a TEXT,b TEXT,status TEXT,PRIMARY KEY(a,b));CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,from_id TEXT,to_id TEXT,text TEXT,at BIGINT);ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_code TEXT;ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_exp BIGINT;CREATE TABLE IF NOT EXISTS notifications(id TEXT PRIMARY KEY,user_id TEXT,text TEXT,at BIGINT,seen INT DEFAULT 0);CREATE TABLE IF NOT EXISTS communities(id TEXT PRIMARY KEY,name TEXT,owner TEXT,owner_name TEXT,at BIGINT);CREATE TABLE IF NOT EXISTS blocks(a TEXT,b TEXT,PRIMARY KEY(a,b));CREATE TABLE IF NOT EXISTS reports(id TEXT PRIMARY KEY,from_id TEXT,about TEXT,reason TEXT,at BIGINT);CREATE TABLE IF NOT EXISTS group_messages(id TEXT PRIMARY KEY,exam TEXT,from_id TEXT,name TEXT,text TEXT,at BIGINT);")
+    pg.query("CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,name TEXT,phone TEXT UNIQUE,pass TEXT,exam TEXT,plan TEXT,at BIGINT);CREATE TABLE IF NOT EXISTS posts(id TEXT PRIMARY KEY,user_id TEXT,name TEXT,text TEXT,likes INT DEFAULT 0,at BIGINT);CREATE TABLE IF NOT EXISTS stories(id TEXT PRIMARY KEY,name TEXT,text TEXT,at BIGINT);CREATE TABLE IF NOT EXISTS friends(a TEXT,b TEXT,status TEXT,PRIMARY KEY(a,b));CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,from_id TEXT,to_id TEXT,text TEXT,at BIGINT);ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_code TEXT;ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_exp BIGINT;CREATE TABLE IF NOT EXISTS notifications(id TEXT PRIMARY KEY,user_id TEXT,text TEXT,at BIGINT,seen INT DEFAULT 0);CREATE TABLE IF NOT EXISTS exam_premium(user_id TEXT,exam TEXT,plan TEXT,until BIGINT,PRIMARY KEY(user_id,exam));CREATE TABLE IF NOT EXISTS communities(id TEXT PRIMARY KEY,name TEXT,owner TEXT,owner_name TEXT,at BIGINT);CREATE TABLE IF NOT EXISTS blocks(a TEXT,b TEXT,PRIMARY KEY(a,b));CREATE TABLE IF NOT EXISTS reports(id TEXT PRIMARY KEY,from_id TEXT,about TEXT,reason TEXT,at BIGINT);CREATE TABLE IF NOT EXISTS group_messages(id TEXT PRIMARY KEY,exam TEXT,from_id TEXT,name TEXT,text TEXT,at BIGINT);")
       .then(()=>console.log('PostgreSQL ready')).catch(e=>console.log('PG error',e.message));
   }catch(e){console.log('pg missing',e.message);pg=null}
 }
@@ -167,6 +167,9 @@ const server=http.createServer((req,res)=>{
     const c={id:Date.now()+'',name:d.name,owner:me,owner_name:u?u.name:'',at:Date.now()};
     if(pg)await q('INSERT INTO communities VALUES($1,$2,$3,$4,$5)',[c.id,c.name,c.owner,c.owner_name,c.at]);
     broadcast({type:'community',community:c});return send(res,200,{community:c})}
+
+  if(url==='/premium/status'&&me){let list=pg?await q('SELECT exam,plan,until FROM exam_premium WHERE user_id=$1',[me]):[];
+    return send(res,200,{premiums:list})}
   if(url==='/admin/data'){
     if((req.headers['x-admin-key']||'')!==(process.env.ADMIN_KEY||'aspirants-admin-2026'))return send(res,403,{error:'wrong key'});
     let users=[],posts=[],groups=[],counts={};
