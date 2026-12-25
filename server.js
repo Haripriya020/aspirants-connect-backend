@@ -5,7 +5,7 @@ let pg=null;
 if(process.env.DATABASE_URL){
   try{const {Pool}=require('pg');
     pg=new Pool({connectionString:process.env.DATABASE_URL,ssl:{rejectUnauthorized:false}});
-    pg.query("CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,name TEXT,phone TEXT UNIQUE,pass TEXT,exam TEXT,plan TEXT,at BIGINT);CREATE TABLE IF NOT EXISTS posts(id TEXT PRIMARY KEY,user_id TEXT,name TEXT,text TEXT,likes INT DEFAULT 0,at BIGINT);CREATE TABLE IF NOT EXISTS stories(id TEXT PRIMARY KEY,name TEXT,text TEXT,at BIGINT);CREATE TABLE IF NOT EXISTS friends(a TEXT,b TEXT,status TEXT,PRIMARY KEY(a,b));CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,from_id TEXT,to_id TEXT,text TEXT,at BIGINT);ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_code TEXT;ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_exp BIGINT;")
+    pg.query("CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,name TEXT,phone TEXT UNIQUE,pass TEXT,exam TEXT,plan TEXT,at BIGINT);CREATE TABLE IF NOT EXISTS posts(id TEXT PRIMARY KEY,user_id TEXT,name TEXT,text TEXT,likes INT DEFAULT 0,at BIGINT);CREATE TABLE IF NOT EXISTS stories(id TEXT PRIMARY KEY,name TEXT,text TEXT,at BIGINT);CREATE TABLE IF NOT EXISTS friends(a TEXT,b TEXT,status TEXT,PRIMARY KEY(a,b));CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,from_id TEXT,to_id TEXT,text TEXT,at BIGINT);ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_code TEXT;ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_exp BIGINT;CREATE TABLE IF NOT EXISTS notifications(id TEXT PRIMARY KEY,user_id TEXT,text TEXT,at BIGINT,seen INT DEFAULT 0);CREATE TABLE IF NOT EXISTS group_messages(id TEXT PRIMARY KEY,exam TEXT,from_id TEXT,name TEXT,text TEXT,at BIGINT);")
       .then(()=>console.log('PostgreSQL ready')).catch(e=>console.log('PG error',e.message));
   }catch(e){console.log('pg missing',e.message);pg=null}
 }
@@ -36,6 +36,10 @@ const server=http.createServer((req,res)=>{
       await q('INSERT INTO users(id,name,phone,pass,exam,plan,at,email) VALUES($1,$2,$3,$4,$5,$6,$7,$8)',[u.id,u.name,u.phone,u.pass,u.exam,u.plan,u.at,u.email]);
     }else{if(db.users.find(x=>x.phone===d.phone))return send(res,400,{error:'Already registered. Login pannunga.'});
       db.users.push(u);db.stats.signups++;save()}
+    if(pg){try{const same=await q('SELECT id FROM users WHERE exam=$1 AND id<>$2',[u.exam,u.id]);
+      for(const s of same){await q('INSERT INTO notifications VALUES($1,$2,$3,$4,0)',[Date.now()+''+s.id,s.id,u.name+' joined '+u.exam+' 🎓 Send friend request?',Date.now()]);
+        push(s.id,{type:'new_aspirant',name:u.name,exam:u.exam,id:u.id})}}catch(e){}}
+    else db.users.filter(x=>x.exam===u.exam&&x.id!==u.id).forEach(x=>push(x.id,{type:'new_aspirant',name:u.name,exam:u.exam,id:u.id}));
     return send(res,200,{token:token(u),user:pub(u)})}
   if(url==='/login'){
     const loginId=(d.phone||d.email||'').toLowerCase();
@@ -112,10 +116,35 @@ const server=http.createServer((req,res)=>{
       :db.messages.filter(m=>(m.from_id===me&&m.to_id===w)||(m.from_id===w&&m.to_id===me));
     return send(res,200,{messages:list})}
   if(url==='/messages'&&me){
+    let fok=false;
+    if(pg)fok=(await q("SELECT 1 FROM friends WHERE a=$1 AND b=$2 AND status='friends'",[me,d.to])).length>0;
+    else fok=db.friends.some(f=>f.a===me&&f.b===d.to&&f.status==='friends');
+    if(!fok)return send(res,403,{error:'Friend accept pannina dhaan chat panna mudiyum'});
     const m={id:Date.now()+'',from_id:me,to_id:d.to,text:d.text,at:Date.now()};
     if(pg)await q('INSERT INTO messages VALUES($1,$2,$3,$4,$5)',[m.id,m.from_id,m.to_id,m.text,m.at]);
     else{db.messages.push(m);save()}
     push(d.to,{type:'message',message:m});return send(res,200,{message:m})}
+
+  if(url==='/notifications'&&me){
+    let list=pg?await q('SELECT * FROM notifications WHERE user_id=$1 ORDER BY at DESC LIMIT 30',[me]):[];
+    return send(res,200,{notifications:list})}
+  if(url==='/group'&&me&&req.method==='GET'){
+    const exam=decodeURIComponent((req.url.split('exam=')[1]||''));
+    let list=pg?await q('SELECT * FROM group_messages WHERE exam=$1 ORDER BY at DESC LIMIT 50',[exam]):[];
+    return send(res,200,{messages:list.reverse()})}
+  if(url==='/group'&&me){
+    let u=pg?(await q('SELECT name,exam FROM users WHERE id=$1',[me]))[0]:db.users.find(x=>x.id===me);
+    const m={id:Date.now()+'',exam:d.exam||u.exam,from_id:me,name:u?u.name:'Aspirant',text:d.text,at:Date.now()};
+    if(pg)await q('INSERT INTO group_messages VALUES($1,$2,$3,$4,$5,$6)',[m.id,m.exam,m.from_id,m.name,m.text,m.at]);
+    broadcast({type:'group_message',message:m});return send(res,200,{message:m})}
+  if(url==='/call/signal'&&me){
+    // only friends can call
+    let ok=false;
+    if(pg)ok=(await q("SELECT 1 FROM friends WHERE a=$1 AND b=$2 AND status='friends'",[me,d.to])).length>0;
+    else ok=db.friends.some(f=>f.a===me&&f.b===d.to&&f.status==='friends');
+    if(!ok)return send(res,403,{error:'Friend accept pannina dhaan call panna mudiyum'});
+    push(d.to,{type:'call_signal',from:me,signal:d.signal,kind:d.kind});
+    return send(res,200,{ok:true})}
   if(url==='/admin'){res.writeHead(200,{'Content-Type':'text/html'});
     return res.end('<h1>Aspirants Connect Admin</h1><p>Database: '+(pg?'PostgreSQL':'JSON')+'</p>')}
   send(res,404,{error:'not found'});
