@@ -145,8 +145,32 @@ const server=http.createServer((req,res)=>{
     if(!ok)return send(res,403,{error:'Friend accept pannina dhaan call panna mudiyum'});
     push(d.to,{type:'call_signal',from:me,signal:d.signal,kind:d.kind});
     return send(res,200,{ok:true})}
+  if(url==='/admin/data'){
+    if((req.headers['x-admin-key']||'')!==(process.env.ADMIN_KEY||'aspirants-admin-2026'))return send(res,403,{error:'wrong key'});
+    let users=[],posts=[],groups=[],counts={};
+    if(pg){users=await q('SELECT id,name,phone,email,exam,plan,at FROM users ORDER BY at DESC LIMIT 100');
+      posts=await q('SELECT * FROM posts ORDER BY at DESC LIMIT 50');
+      groups=await q('SELECT * FROM group_messages ORDER BY at DESC LIMIT 50');
+      counts={users:(await q('SELECT count(*) c FROM users'))[0].c,posts:(await q('SELECT count(*) c FROM posts'))[0].c,
+        messages:(await q('SELECT count(*) c FROM messages'))[0].c,group:(await q('SELECT count(*) c FROM group_messages'))[0].c}}
+    return send(res,200,{counts,users,posts,groups})}
   if(url==='/admin'){res.writeHead(200,{'Content-Type':'text/html'});
-    return res.end('<h1>Aspirants Connect Admin</h1><p>Database: '+(pg?'PostgreSQL':'JSON')+'</p>')}
+    return res.end(`<!doctype html><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Aspirants Connect Admin</title>
+<body style="font-family:sans-serif;background:#0b1026;color:#fff;padding:20px">
+<h1>🎓 Aspirants Connect Admin Dashboard</h1>
+<p>Admin key podunga:</p><input id=k type=password style="padding:12px;border-radius:10px;width:260px">
+<button onclick=load() style="padding:12px 20px;border-radius:10px;background:#22c55e;color:#fff;border:0">Open Dashboard</button>
+<div id=out style="margin-top:20px"></div>
+<script>
+function esc(s){return String(s||'').replace(/</g,'&lt;')}
+function load(){fetch('/admin/data',{headers:{'x-admin-key':document.getElementById('k').value}})
+.then(r=>r.json()).then(d=>{if(d.error){out.innerHTML='❌ Wrong key';return}
+out.innerHTML='<h2>Users: '+d.counts.users+' | Posts: '+d.counts.posts+' | Chats: '+d.counts.messages+' | Group msgs: '+d.counts.group+'</h2>'
++'<h3>👥 Users</h3>'+d.users.map(u=>'<p>'+esc(u.name)+' — '+esc(u.exam)+' — '+esc(u.phone)+' — '+esc(u.email||'')+'</p>').join('')
++'<h3>📝 Posts</h3>'+d.posts.map(p=>'<p><b>'+esc(p.name)+':</b> '+esc(p.text)+'</p>').join('')
++'<h3>💬 Group Messages</h3>'+d.groups.map(g=>'<p>['+esc(g.exam)+'] <b>'+esc(g.name)+':</b> '+esc(g.text)+'</p>').join('')})}
+</script></body>`)}
   send(res,404,{error:'not found'});
   }catch(e){send(res,500,{error:e.message})}
  });
