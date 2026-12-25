@@ -5,7 +5,7 @@ let pg=null;
 if(process.env.DATABASE_URL){
   try{const {Pool}=require('pg');
     pg=new Pool({connectionString:process.env.DATABASE_URL,ssl:{rejectUnauthorized:false}});
-    pg.query("CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,name TEXT,phone TEXT UNIQUE,pass TEXT,exam TEXT,plan TEXT,at BIGINT);CREATE TABLE IF NOT EXISTS posts(id TEXT PRIMARY KEY,user_id TEXT,name TEXT,text TEXT,likes INT DEFAULT 0,at BIGINT);CREATE TABLE IF NOT EXISTS stories(id TEXT PRIMARY KEY,name TEXT,text TEXT,at BIGINT);CREATE TABLE IF NOT EXISTS friends(a TEXT,b TEXT,status TEXT,PRIMARY KEY(a,b));CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,from_id TEXT,to_id TEXT,text TEXT,at BIGINT);ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_code TEXT;ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_exp BIGINT;CREATE TABLE IF NOT EXISTS notifications(id TEXT PRIMARY KEY,user_id TEXT,text TEXT,at BIGINT,seen INT DEFAULT 0);CREATE TABLE IF NOT EXISTS group_messages(id TEXT PRIMARY KEY,exam TEXT,from_id TEXT,name TEXT,text TEXT,at BIGINT);")
+    pg.query("CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,name TEXT,phone TEXT UNIQUE,pass TEXT,exam TEXT,plan TEXT,at BIGINT);CREATE TABLE IF NOT EXISTS posts(id TEXT PRIMARY KEY,user_id TEXT,name TEXT,text TEXT,likes INT DEFAULT 0,at BIGINT);CREATE TABLE IF NOT EXISTS stories(id TEXT PRIMARY KEY,name TEXT,text TEXT,at BIGINT);CREATE TABLE IF NOT EXISTS friends(a TEXT,b TEXT,status TEXT,PRIMARY KEY(a,b));CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,from_id TEXT,to_id TEXT,text TEXT,at BIGINT);ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_code TEXT;ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_exp BIGINT;CREATE TABLE IF NOT EXISTS notifications(id TEXT PRIMARY KEY,user_id TEXT,text TEXT,at BIGINT,seen INT DEFAULT 0);CREATE TABLE IF NOT EXISTS blocks(a TEXT,b TEXT,PRIMARY KEY(a,b));CREATE TABLE IF NOT EXISTS reports(id TEXT PRIMARY KEY,from_id TEXT,about TEXT,reason TEXT,at BIGINT);CREATE TABLE IF NOT EXISTS group_messages(id TEXT PRIMARY KEY,exam TEXT,from_id TEXT,name TEXT,text TEXT,at BIGINT);")
       .then(()=>console.log('PostgreSQL ready')).catch(e=>console.log('PG error',e.message));
   }catch(e){console.log('pg missing',e.message);pg=null}
 }
@@ -119,6 +119,8 @@ const server=http.createServer((req,res)=>{
     let fok=false;
     if(pg)fok=(await q("SELECT 1 FROM friends WHERE a=$1 AND b=$2 AND status='friends'",[me,d.to])).length>0;
     else fok=db.friends.some(f=>f.a===me&&f.b===d.to&&f.status==='friends');
+    if(pg&&(await q('SELECT 1 FROM blocks WHERE (a=$1 AND b=$2) OR (a=$2 AND b=$1)',[me,d.to])).length)
+      return send(res,403,{error:'Blocked'});
     if(!fok)return send(res,403,{error:'Friend accept pannina dhaan chat panna mudiyum'});
     const m={id:Date.now()+'',from_id:me,to_id:d.to,text:d.text,at:Date.now()};
     if(pg)await q('INSERT INTO messages VALUES($1,$2,$3,$4,$5)',[m.id,m.from_id,m.to_id,m.text,m.at]);
@@ -144,6 +146,14 @@ const server=http.createServer((req,res)=>{
     else ok=db.friends.some(f=>f.a===me&&f.b===d.to&&f.status==='friends');
     if(!ok)return send(res,403,{error:'Friend accept pannina dhaan call panna mudiyum'});
     push(d.to,{type:'call_signal',from:me,signal:d.signal,kind:d.kind});
+    return send(res,200,{ok:true})}
+
+  if(url==='/block'&&me){if(pg){await q('INSERT INTO blocks VALUES($1,$2) ON CONFLICT DO NOTHING',[me,d.to]);
+    await q("DELETE FROM friends WHERE (a=$1 AND b=$2) OR (a=$2 AND b=$1)",[me,d.to])}
+    return send(res,200,{ok:true})}
+  if(url==='/report'&&me){if(pg)await q('INSERT INTO reports VALUES($1,$2,$3,$4,$5)',[Date.now()+'',me,d.about||'',d.reason||'',Date.now()]);
+    return send(res,200,{ok:true})}
+  if(url==='/messages/clear'&&me){if(pg)await q('DELETE FROM messages WHERE (from_id=$1 AND to_id=$2) OR (from_id=$2 AND to_id=$1)',[me,d.to]);
     return send(res,200,{ok:true})}
   if(url==='/admin/data'){
     if((req.headers['x-admin-key']||'')!==(process.env.ADMIN_KEY||'aspirants-admin-2026'))return send(res,403,{error:'wrong key'});
